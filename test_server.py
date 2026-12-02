@@ -11,7 +11,15 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from server import EventBroker, LiftStore, RateLimiter, make_handler, recommend_lift
+from server import (
+    OUTAGE_RECHECK_SECONDS,
+    POSITION_MAX_AGE_SECONDS,
+    EventBroker,
+    LiftStore,
+    RateLimiter,
+    make_handler,
+    recommend_lift,
+)
 
 
 class LiftTrackerTests(unittest.TestCase):
@@ -220,76 +228,147 @@ class LiftTrackerTests(unittest.TestCase):
         return self.store.update_lift(4, floor=d_marina[0], direction=d_marina[1])
 
     def test_recommendation_scenarios(self) -> None:
-        # Test 1 (User's example): C Wing Floor 4 -> Ground.
-        # C Nitte 10▼ (55), C Marina 7▼ (25), D Nitte 3▲ (57), D Marina 8▲ (95) -> C Marina
-        state = self._set_all_four(("10", "down"), ("7", "down"), ("3", "up"), ("8", "up"))
-        rec1 = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", now_sec=state["server_time"])
-        self.assertEqual(rec1["best"]["name"], "HB 4 C Wing Marina End Lift")
+        # Test 1 (Worked example Room -> Ground): C Wing Floor 8, p=4 (x=26), a=0
+        # CN=3▲, CF=12●, DN=10▼, DF=2▼ -> CN wins (≈ 87s) because DN passes floor 8 while walking
+        state = self._set_all_four(("3", "up"), ("12", "idle"), ("10", "down"), ("2", "down"))
+        rec1 = recommend_lift(state, wing="C Wing", location="room", saved_floor="8", room_pos=4, now_sec=state["server_time"])
+        self.assertEqual(rec1["best"]["name"], "HB 4 C Wing Nitte End Lift")
+        self.assertAlmostEqual(rec1["score"], 87.0, delta=1.0)
         self.assertFalse(rec1["from_other_wing"])
 
-        # Test 2: C Wing Floor 4 -> Ground, both C Wing lifts far above going Up (12▲, 11▲), D Nitte idle on Floor 4 -> D Nitte
-        state = self._set_all_four(("12", "up"), ("11", "up"), ("4", "idle"), ("9", "up"))
-        rec2 = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", now_sec=state["server_time"])
-        self.assertEqual(rec2["best"]["name"], "HB 4 D Wing Nitte End Lift")
-        self.assertTrue(rec2["from_other_wing"])
+        # Test 2 (Worked example Ground -> Room): same lifts, f=8, p=4 -> CN wins (≈ 108.7s) over DN (≈ 117.8s)
+        rec2 = recommend_lift(state, wing="C Wing", location="ground", saved_floor="8", room_pos=4, now_sec=state["server_time"])
+        self.assertEqual(rec2["best"]["name"], "HB 4 C Wing Nitte End Lift")
+        self.assertAlmostEqual(rec2["score"], 108.7, delta=1.5)
 
-        # Test 3: Ground (C Wing), all 4 lifts idle on Ground -> C Wing Nitte End (Near Entrance tie-breaker)
-        state = self._set_all_four(("G", "idle"), ("G", "idle"), ("G", "idle"), ("G", "idle"))
-        rec3 = recommend_lift(state, wing="C Wing", location="ground", saved_floor="4", now_sec=state["server_time"])
-        self.assertEqual(rec3["best"]["name"], "HB 4 C Wing Nitte End Lift")
-        self.assertFalse(rec3["from_other_wing"])
+        # Test 3 (User's screenshot case): C Wing, Floor 4, Nitte End (p=5)
+        # CN=12▼, CF=1▲, DN=11●, DF=11⚠ -> CN wins for both Room and Ground
+        state = self._set_all_four(("12", "down"), ("1", "up"), ("11", "idle"), ("11", "unavailable"))
+        rec3_room = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
+        self.assertEqual(rec3_room["best"]["name"], "HB 4 C Wing Nitte End Lift")
+        rec3_ground = recommend_lift(state, wing="C Wing", location="ground", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
+        self.assertEqual(rec3_ground["best"]["name"], "HB 4 C Wing Nitte End Lift")
 
-        # Test 4: Ground (C Wing), C lifts far up (11▲, 9▼), D Nitte idle on Ground -> D Nitte (Ground lobby crossover)
-        state = self._set_all_four(("11", "up"), ("9", "down"), ("G", "idle"), ("6", "up"))
-        rec4 = recommend_lift(state, wing="C Wing", location="ground", saved_floor="4", now_sec=state["server_time"])
-        self.assertEqual(rec4["best"]["name"], "HB 4 D Wing Nitte End Lift")
-        self.assertTrue(rec4["from_other_wing"])
+        # Test 4a (10s walk tie-break): Ground, C Wing Floor 4, Nitte End, CN=10▼ (76.9s, walk=25s) vs DN=G● (73.4s, walk=50s)
+        # Difference is 3.5s (<= 10s), so tie-break picks CN (less walking)!
+        state = self._set_all_four(("10", "down"), ("12", "idle"), ("G", "idle"), ("9", "up"))
+        rec4_tie = recommend_lift(state, wing="C Wing", location="ground", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
+        self.assertEqual(rec4_tie["best"]["name"], "HB 4 C Wing Nitte End Lift")
 
-        # Test 5: D Wing Floor 5 -> Ground: D Nitte 4▼ (already passed 5: score 35) vs D Marina 8▼ (heading to 5: score 25) -> D Marina
-        state = self._set_all_four(("2", "up"), ("1", "up"), ("4", "down"), ("8", "down"))
-        rec5 = recommend_lift(state, wing="D Wing", location="room", saved_floor="5", now_sec=state["server_time"])
-        self.assertEqual(rec5["best"]["name"], "HB 4 D Wing Marina End Lift")
-        self.assertFalse(rec5["from_other_wing"])
+        # Test 4b (Ground vs Room switching): CN=12●, CF=12●, DN=G●, DF=9▲
+        # Room (Floor 4 -> Down): CN (12●, walk=25s, wait=29s, Total=72.4s) beats DN (walk=50s, wait=17s, Total=85.4s)
+        # Ground (G -> Floor 4): DN (G●, Total=73.4s) beats CN (12●, Total=84.4s) by > 10s
+        state = self._set_all_four(("12", "idle"), ("12", "idle"), ("G", "idle"), ("9", "up"))
+        rec4_room = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
+        self.assertEqual(rec4_room["best"]["name"], "HB 4 C Wing Nitte End Lift")
+        rec4_ground = recommend_lift(state, wing="C Wing", location="ground", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
+        self.assertEqual(rec4_ground["best"]["name"], "HB 4 D Wing Nitte End Lift")
+        self.assertTrue(rec4_ground["from_other_wing"])
 
-        # Test 6: D Wing Floor 7 -> Ground: D Marina idle right on Floor 7 (score 2) beats D Nitte 9▼ (score 15)
-        state = self._set_all_four(("7", "idle"), ("10", "down"), ("9", "down"), ("7", "idle"))
-        rec6 = recommend_lift(state, wing="D Wing", location="room", saved_floor="7", now_sec=state["server_time"])
-        self.assertEqual(rec6["best"]["name"], "HB 4 D Wing Marina End Lift")
+        # Test 5 (Marina End room): C Wing Floor 6, Marina End (p=25, x=5):
+        # Fresh CF at Floor 6● is eligible, while CN's 200-second-old position is excluded.
+        state = self._set_all_four(("12", "idle"), ("6", "idle"), ("5", "idle"), ("1", "up"))
+        now_5 = state["server_time"] + 10.0
+        state["lifts"][0]["updated_at"] = now_5 - 200.0
+        state["lifts"][1]["updated_at"] = now_5
+        state["lifts"][2]["updated_at"] = now_5
+        state["lifts"][3]["updated_at"] = now_5
+        rec5 = recommend_lift(state, wing="C Wing", location="room", saved_floor="6", near_end="marina", now_sec=now_5)
+        self.assertEqual(rec5["best"]["name"], "HB 4 C Wing Marina End Lift")
 
-        # Test 7: C Wing Floor 12 -> Ground: C Nitte Unavailable, C Marina 11▲ coming up (score 22) vs D Nitte 12▼ (score 30) -> C Marina
-        state = self._set_all_four(("4", "unavailable"), ("11", "up"), ("12", "down"), ("5", "idle"))
-        rec7 = recommend_lift(state, wing="C Wing", location="room", saved_floor="12", now_sec=state["server_time"])
-        self.assertEqual(rec7["best"]["name"], "HB 4 C Wing Marina End Lift")
-        self.assertFalse(rec7["from_other_wing"])
+        # Test 6 (D Wing Floor 7 -> Ground, Nitte End): DN=11▼ projects to L'=8.28▼ (right above Floor 7, Total≈63s) -> DN wins
+        state = self._set_all_four(("1", "up"), ("2", "up"), ("11", "down"), ("7", "idle"))
+        rec6 = recommend_lift(state, wing="D Wing", location="room", saved_floor="7", near_end="nitte", now_sec=state["server_time"])
+        self.assertEqual(rec6["best"]["name"], "HB 4 D Wing Nitte End Lift")
 
-        # Test 8: Both C Wing lifts Unavailable (Floor 4 -> Ground) -> D Nitte 6▼ beats D Marina 2●
+        # Test 7 (Both C Wing lifts Unavailable): Floor 4 -> Ground, Nitte End -> DN=6▼ beats DF=2●
         state = self._set_all_four(("4", "unavailable"), ("7", "unavailable"), ("6", "down"), ("2", "idle"))
-        rec8 = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", now_sec=state["server_time"])
-        self.assertEqual(rec8["best"]["name"], "HB 4 D Wing Nitte End Lift")
-        self.assertTrue(rec8["from_other_wing"])
+        rec7 = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
+        self.assertEqual(rec7["best"]["name"], "HB 4 D Wing Nitte End Lift")
+        self.assertTrue(rec7["from_other_wing"])
 
-        # Test 9: Stale report (15m old on Floor 1) vs Fresh report (10s old on Floor 2) at Ground (C Wing) -> Fresh C Marina
-        state = self._set_all_four(("1", "idle"), ("2", "idle"), ("4", "down"), ("8", "up"))
-        now_sec = state["server_time"] + 10.0
-        state["lifts"][0]["updated_at"] = now_sec - 900.0
-        state["lifts"][1]["updated_at"] = now_sec - 10.0
-        state["lifts"][2]["updated_at"] = now_sec - 10.0
-        state["lifts"][3]["updated_at"] = now_sec - 10.0
-        rec9 = recommend_lift(state, wing="C Wing", location="ground", saved_floor="4", now_sec=now_sec)
-        self.assertEqual(rec9["best"]["name"], "HB 4 C Wing Marina End Lift")
+        # Test 8: Ten-minute-old positions are too old to recommend.
+        state = self._set_all_four(("4", "down"), ("1", "up"), ("4", "idle"), ("12", "idle"))
+        now_sec = state["server_time"] + 600.0
+        rec8 = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="nitte", now_sec=now_sec)
+        self.assertIsNone(rec8["best"])
+        self.assertFalse(rec8["advise_stairs"])
 
-        # Test 10: All 4 lifts Unavailable -> best is None
+        # Test 9 (Stairs advisory for 21yo with 3kg backpack): down=8s/floor (16s on Floor 2), up=12s/floor (24s on Floor 2)
+        state = self._set_all_four(("11", "up"), ("10", "up"), ("9", "idle"), ("12", "idle"))
+        rec9_down = recommend_lift(state, wing="C Wing", location="room", saved_floor="2", near_end="nitte", now_sec=state["server_time"])
+        self.assertTrue(rec9_down["advise_stairs"])
+        self.assertEqual(rec9_down["stairs_time"], 16.0)
+        rec9_up = recommend_lift(state, wing="C Wing", location="ground", saved_floor="2", near_end="nitte", now_sec=state["server_time"])
+        self.assertTrue(rec9_up["advise_stairs"])
+        self.assertEqual(rec9_up["stairs_time"], 24.0)
+
+        # Test 10 (All 4 lifts Unavailable): best is None and advise_stairs is True
         state = self._set_all_four(("G", "unavailable"), ("5", "unavailable"), ("8", "unavailable"), ("12", "unavailable"))
-        rec10 = recommend_lift(state, wing="C Wing", location="ground", saved_floor="4", now_sec=state["server_time"])
+        rec10 = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
         self.assertIsNone(rec10["best"])
+        self.assertTrue(rec10["advise_stairs"])
 
-        # Test 11: Room Floor 4 (C Wing): C Nitte 8▼ (35) vs C Marina 7▼ (25) — 1 floor difference
-        # If near Nitte End, Nitte wins (35 vs 25+12=37); if near Marina End, Marina wins (25 vs 35+12=47)
-        state = self._set_all_four(("8", "down"), ("7", "down"), ("2", "up"), ("1", "up"))
-        rec11_nitte = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="nitte", now_sec=state["server_time"])
-        self.assertEqual(rec11_nitte["best"]["name"], "HB 4 C Wing Nitte End Lift")
-        rec11_marina = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="marina", now_sec=state["server_time"])
-        self.assertEqual(rec11_marina["best"]["name"], "HB 4 C Wing Marina End Lift")
+    def test_unreported_lifts_have_no_observation_or_recommendation(self) -> None:
+        status, state, _ = self._request("GET", "/api/state?block=HB%205")
+        self.assertEqual(status, 200)
+        for lift in state["lifts"]:
+            self.assertEqual(lift["report_count"], 0)
+            self.assertIsNone(lift["updated_at"])
+        self.assertEqual(state["position_max_age_seconds"], POSITION_MAX_AGE_SECONDS)
+        self.assertEqual(state["outage_recheck_seconds"], OUTAGE_RECHECK_SECONDS)
+        rec = recommend_lift(state, "C Wing", "room", "8", now_sec=state["server_time"])
+        self.assertIsNone(rec["best"])
+        self.assertFalse(rec["advise_stairs"])
+
+    def test_positions_expire_at_the_cutoff_and_new_reports_restore_eligibility(self) -> None:
+        state = self.store.update_lift(1, "8", "down")
+        observed = state["lifts"][0]["updated_at"]
+        cutoff = observed + POSITION_MAX_AGE_SECONDS
+        still_fresh = recommend_lift(state, "C Wing", "room", "8", now_sec=cutoff - 0.01)
+        expired = recommend_lift(state, "C Wing", "room", "8", now_sec=cutoff)
+        self.assertEqual(still_fresh["best"]["id"], 1)
+        self.assertIsNone(expired["best"])
+
+        updated_state = self.store.update_lift(1, "7", "idle")
+        restored = recommend_lift(
+            updated_state, "C Wing", "room", "8", now_sec=updated_state["server_time"]
+        )
+        self.assertEqual(restored["best"]["floor"], "7")
+
+    def test_outage_stays_excluded_after_its_reconfirmation_deadline(self) -> None:
+        state = self._set_all_four(*[("G", "unavailable")] * 4)
+        now = state["server_time"] + POSITION_MAX_AGE_SECONDS
+        still_recent = recommend_lift(state, "C Wing", "room", "8", now_sec=now)
+        self.assertIsNone(still_recent["best"])
+        self.assertTrue(still_recent["advise_stairs"])
+
+        cutoff = min(lift["updated_at"] for lift in state["lifts"]) + OUTAGE_RECHECK_SECONDS
+        needs_recheck = recommend_lift(state, "C Wing", "room", "8", now_sec=cutoff)
+        self.assertIsNone(needs_recheck["best"])
+        self.assertFalse(needs_recheck["advise_stairs"])
+
+    def test_report_revision_matches_live_event_and_persists_across_reopen(self) -> None:
+        hb4_events = self.broker.subscribe("HB 4")
+        hb5_events = self.broker.subscribe("HB 5")
+        _, initial, _ = self._request("GET", "/api/state?block=HB%205")
+        status, report, _ = self._request(
+            "POST", "/api/lifts/1/report", {"block": "HB 5", "floor": "7", "direction": "down"}
+        )
+        self.assertEqual(status, 200)
+        event = hb5_events.get(timeout=1)
+        event_type, event_data = event.splitlines()[:2]
+        self.assertEqual(event_type, "event: state")
+        snapshot = json.loads(event_data.removeprefix("data: "))
+        self.assertEqual(snapshot["building_name"], "HB 5")
+        self.assertGreater(snapshot["revision"], initial["revision"])
+        self.assertEqual(snapshot["revision"], report["revision"])
+        self.assertTrue(hb4_events.empty())
+
+        reopened = LiftStore(self.db_path)
+        self.assertEqual(reopened.get_state("HB 5")["revision"], report["revision"])
+        config = reopened.update_config(lift_names={"1": "Updated lift"})
+        self.assertGreater(config["revision"], report["revision"])
 
     def test_multi_block_lifts_isolated_and_named_per_block(self) -> None:
         status, hb2, _ = self._request("GET", "/api/state?block=HB%202")

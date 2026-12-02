@@ -8,6 +8,7 @@ A lightweight, crowdsourced real-time lift tracker web app built for hostel bloc
 - **One-Tap Ground / Room Recommendation**:
   - Choose **Ground** (entering the hostel, going up) or **Room** (leaving your saved floor, going down) to see the best recommended lift across all 4 lifts in your chosen block.
   - Takes floor distance, lift direction (`Going Up`, `Going Down`, `Idle`, `Lift Unavailable`), `Near Entrance` preference at Ground, cross-wing walking penalty, room end proximity (`Nitte End` / `Marina End`), and report freshness into account.
+  - Positions expire for recommendations after 2 minutes. Unreported lifts show **No reports yet**. Outage reports stay visible and ask for reconfirmation after 30 minutes.
 - **Per-Hostel-Block State**: Each hostel block (`HB 1`–`HB 6`) tracks its own 4 lifts independently (`<Block> C Wing Nitte End Lift`, `<Block> C Wing Marina End Lift`, `<Block> D Wing Nitte End Lift`, `<Block> D Wing Marina End Lift`).
 - **One-Time Browser Settings**: Save your **Hostel Block**, **Wing** (`C Wing` / `D Wing`), **Floor** (`G`–`12`), and **Near End** (`Nitte End` / `Marina End`) permanently in `localStorage`.
 - **Two-Mode Theme**: Light mode and dark mode toggle persisted in `localStorage`.
@@ -37,4 +38,5 @@ Open in your browser:
 
 ```bash
 python -m unittest test_server.py -v
+node --test test_client.cjs
 ```

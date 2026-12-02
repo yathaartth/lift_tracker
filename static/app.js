@@ -18,14 +18,17 @@
   };
 
   let appState = null;
-  let serverOffsetMs = 0;
+  let serverOffsetSec = null;
   let selectedLocation = null; // null until user picks "ground" or "room"
   let cooldownUntilMs = 0;
   let activeEventSource = null;
+  let blockView = null;
 
   let residentProfile = loadProfile();
 
   // Modal draft state
+  let draftView = null;
+  let reportPending = false;
   let draftLiftId = 1;
   let draftFloor = "G";
   let draftDirection = "up";
@@ -169,21 +172,42 @@
       els.submitReportBtn.textContent = `Wait ${rem}s`;
     } else {
       els.cooldownHint.classList.add("hidden");
-      els.submitReportBtn.disabled = false;
-      els.submitReportBtn.textContent = "Post Update";
+      els.submitReportBtn.disabled = reportPending;
+      els.submitReportBtn.textContent = reportPending ? "Posting…" : "Post Update";
     }
   }
 
-  function formatAgo(unixSeconds) {
-    const nowSec = (Date.now() + serverOffsetMs) / 1000;
-    const diff = Math.max(0, Math.floor(nowSec - unixSeconds));
-    if (diff < 10) return { text: "Just now", cls: "fresh" };
-    if (diff < 60) return { text: `${diff}s ago`, cls: "fresh" };
+  function serverNowSec() {
+    return performance.now() / 1000 + serverOffsetSec;
+  }
+
+  function reportAge(updatedAt) {
+    return Math.max(0, serverNowSec() - updatedAt);
+  }
+
+  function formatAgo(age) {
+    const diff = Math.floor(age);
+    if (diff < 10) return "just now";
+    if (diff < 60) return `${diff}s ago`;
     const mins = Math.floor(diff / 60);
-    if (mins < 10) return { text: `${mins}m ago`, cls: "" };
-    if (mins < 60) return { text: `${mins}m ago`, cls: "stale" };
-    const hrs = Math.floor(mins / 60);
-    return { text: `${hrs}h ago`, cls: "stale" };
+    if (mins < 60) return `${mins}m ago`;
+    return `${Math.floor(mins / 60)}h ago`;
+  }
+
+  function hasReport(lift) {
+    return lift.report_count > 0 && Number.isFinite(lift.updated_at);
+  }
+
+  function formatReportAge(updatedAt, outage) {
+    const age = reportAge(updatedAt);
+    const limit = outage ? appState.outage_recheck_seconds : appState.position_max_age_seconds;
+    const ago = formatAgo(age);
+    const stale = age >= limit;
+    const suffix = !stale ? "" : outage ? " · Please reconfirm" : " · Position out of date";
+    return {
+      text: `${outage ? "Outage reported" : "Last seen"} ${ago}${suffix}`,
+      cls: stale ? "stale" : "fresh",
+    };
   }
 
   function isUnavailable(dir) {
@@ -203,13 +227,6 @@
     return wings;
   }
 
-  function getChosenBlockName(state) {
-    if (residentProfile.configured && residentProfile.hostelBlock) {
-      return residentProfile.hostelBlock;
-    }
-    return state ? state.building_name : "HB 4";
-  }
-
   function getTargetWing(state) {
     const wings = getUniqueWings(state);
     if (!wings.length || !residentProfile.configured) return "";
@@ -220,50 +237,128 @@
     return match || "";
   }
 
-  function scoreLifts(lifts, state, myFloor, wantDir, targetWing) {
+  const CORRIDOR_ROOMS = 30;
+  const CORRIDOR_CURVE = 10;
+  const ENTRANCE_X = CORRIDOR_ROOMS + CORRIDOR_CURVE / 2; // 35
+  const T_FLIGHT = 3.0;
+  const T_STOP = 8.0;
+  const P_STOP = 0.2;
+  const T_EFF = T_FLIGHT + P_STOP * T_STOP; // 4.6
+  const T_WAKE = 5.0;
+  const T_WALK = 2.5;
+  const ALPHA_OVERSHOOT = 0.4;
+  const STALE_GRACE_SEC = 60.0;
+  const STALE_LAMBDA = 0.3;
+  const TIE_BREAK_SEC = 10.0;
+  const T_STAIRS_UP = 12.0;    // Moderate 21yo student with 3 kg backpack climbing up
+  const T_STAIRS_DOWN = 8.0;   // Moderate 21yo student with 3 kg backpack climbing down
+
+  function liftCorridorX(lift) {
+    const wingLower = (lift.wing || "").toLowerCase();
+    const nameLower = (lift.name || "").toLowerCase();
+    const isDWing = wingLower.includes("d wing") || nameLower.includes("d wing") || lift.id === 3 || lift.id === 4;
+    const isMarina = nameLower.includes("marina") || lift.zone === "Far End" || lift.id === 2 || lift.id === 4;
+    if (isDWing) {
+      return isMarina ? CORRIDOR_ROOMS * 2 + CORRIDOR_CURVE : CORRIDOR_ROOMS + CORRIDOR_CURVE;
+    }
+    return isMarina ? 0 : CORRIDOR_ROOMS;
+  }
+
+  function roomCorridorX(wing, nearEnd) {
+    const p = nearEnd === "nitte" ? 5 : nearEnd === "marina" ? 25 : 15;
+    if ((wing || "").toLowerCase().includes("d wing")) {
+      return CORRIDOR_ROOMS + CORRIDOR_CURVE + p;
+    }
+    return CORRIDOR_ROOMS - p;
+  }
+
+  function projectLift(direction, floorIdx, walkIn, topIdx) {
+    if (direction === "idle") {
+      return { state: "idle", floor: floorIdx };
+    }
+    const moves = walkIn / T_EFF;
+    if (direction === "up") {
+      const projected = floorIdx + moves;
+      if (projected >= topIdx) return { state: "idle", floor: topIdx };
+      return { state: "up", floor: projected };
+    }
+    const projected = floorIdx - moves;
+    if (projected <= 0) return { state: "idle", floor: 0 };
+    return { state: "down", floor: projected };
+  }
+
+  function floorsToReach(projState, lPrime, callF, wantDir, topIdx) {
+    if (projState === "idle") {
+      return Math.abs(lPrime - callF);
+    }
+    if (wantDir === "up" && projState === "up" && lPrime <= callF) {
+      return callF - lPrime;
+    }
+    if (wantDir === "down" && projState === "down" && lPrime >= callF) {
+      return lPrime - callF;
+    }
+    const m = Math.max(lPrime, callF);
+    const tUp = m + ALPHA_OVERSHOOT * (topIdx - m);
+    if (projState === "up" && wantDir === "down") {
+      return (tUp - lPrime) + (tUp - callF);
+    }
+    if (projState === "down" && wantDir === "up") {
+      return lPrime + callF;
+    }
+    if (projState === "up" && wantDir === "up") {
+      return (tUp - lPrime) + tUp + callF;
+    }
+    return lPrime + tUp + (tUp - callF);
+  }
+
+  function formatDuration(sec) {
+    const rounded = Math.max(1, Math.round(sec));
+    if (rounded < 60) return `≈ ${rounded} s`;
+    const mins = Math.floor(rounded / 60);
+    const rem = rounded % 60;
+    return rem > 0 ? `≈ ${mins} min ${rem} s` : `≈ ${mins} min`;
+  }
+
+  function scoreLifts(lifts, state, roomFloor, wantDir, targetWing) {
     const floors = state.floors;
-    const myIdx = floors.indexOf(myFloor);
-    if (myIdx === -1) return [];
-    const nowSec = (Date.now() + serverOffsetMs) / 1000;
+    const roomFloorIdx = floors.indexOf(roomFloor);
+    if (roomFloorIdx === -1) return [];
+    const topIdx = Math.max(1, floors.length - 1);
+    const callF = selectedLocation === "ground" ? 0 : roomFloorIdx;
+
+    const roomX = roomCorridorX(targetWing || residentProfile.wing, residentProfile.nearEnd);
+    const startX = selectedLocation === "ground" ? ENTRANCE_X : roomX;
+    const endX = selectedLocation === "ground" ? roomX : ENTRANCE_X;
 
     return lifts
-      .filter((l) => !isUnavailable(l.direction))
+      .filter((lift) => (
+        !isUnavailable(lift.direction) && hasReport(lift) && floors.includes(lift.floor)
+        && reportAge(lift.updated_at) < state.position_max_age_seconds
+      ))
       .map((lift) => {
+        const ageSec = reportAge(lift.updated_at);
+        const liftX = liftCorridorX(lift);
+        const walkIn = T_WALK * Math.abs(startX - liftX);
+        const walkOut = T_WALK * Math.abs(liftX - endX);
+        const walkTotal = walkIn + walkOut;
+        const rideTime = roomFloorIdx * T_EFF;
+
         const liftIdx = floors.indexOf(lift.floor);
-        const dist = Math.abs(liftIdx - myIdx);
-        const ageSec = Math.max(0, nowSec - lift.updated_at);
+        const proj = projectLift(lift.direction, liftIdx, walkIn, topIdx);
+        const dFloors = floorsToReach(proj.state, proj.floor, callF, wantDir, topIdx);
+        const wait = proj.state === "idle" ? dFloors * T_FLIGHT + T_WAKE : dFloors * T_EFF;
+        const stalePen = STALE_LAMBDA * Math.max(0, ageSec - STALE_GRACE_SEC);
+        const total = walkTotal + wait + rideTime + stalePen;
 
-        let score = dist * 10;
-        if (lift.direction === "idle") {
-          score += 2;
-        } else if (wantDir === "up") {
-          if (lift.direction === "up" && liftIdx <= myIdx) score -= 5;
-          else if (lift.direction === "up" && liftIdx > myIdx) score += 25;
-          else if (lift.direction === "down" && liftIdx >= myIdx) score += 12;
-          else score += 20;
-        } else {
-          if (lift.direction === "down" && liftIdx >= myIdx) score -= 5;
-          else if (lift.direction === "down" && liftIdx < myIdx) score += 25;
-          else if (lift.direction === "up" && liftIdx <= myIdx) score += 12;
-          else score += 20;
-        }
-
-        if (wantDir === "up" && lift.zone === "Near Entrance") {
-          score -= 1;
-        }
         const sameWing = !targetWing || lift.wing === targetWing;
-        if (!sameWing) {
-          score += selectedLocation === "ground" ? 15 : 35;
-        } else if (selectedLocation === "room" && residentProfile.nearEnd) {
-          const isMarinaLift = lift.name.toLowerCase().includes("marina") || lift.zone === "Far End";
-          const isNitteLift = lift.name.toLowerCase().includes("nitte") || lift.zone === "Near Entrance";
-          if (residentProfile.nearEnd === "nitte" && isMarinaLift) score += 12;
-          if (residentProfile.nearEnd === "marina" && isNitteLift) score += 12;
-        }
-        if (ageSec > 300) score += Math.min(30, (ageSec - 300) / 30);
-        return { lift, score, sameWing };
+        return {
+          lift,
+          score: Math.round(total * 100) / 100,
+          walk: Math.round(walkTotal * 100) / 100,
+          sameWing,
+        };
       })
-      .sort((a, b) => a.score - b.score);
+      .sort((a, b) => a.score - b.score || a.walk - b.walk);
   }
 
   function computeRecommendation(state) {
@@ -273,23 +368,44 @@
       return { needsProfile: true };
     }
 
-    const myFloor = selectedLocation === "ground"
-      ? state.floors[0]
-      : (state.floors.includes(residentProfile.floor) ? residentProfile.floor : state.floors[0]);
+    const roomFloor = state.floors.includes(residentProfile.floor)
+      ? residentProfile.floor
+      : state.floors[0];
+    const roomIdx = Math.max(0, state.floors.indexOf(roomFloor));
     const wantDir = selectedLocation === "ground" ? "up" : "down";
     const targetWing = getTargetWing(state);
+    const stairsRate = selectedLocation === "ground" ? T_STAIRS_UP : T_STAIRS_DOWN;
+    const stairsTime = roomIdx * stairsRate;
 
-    const ranked = scoreLifts(state.lifts, state, myFloor, wantDir, targetWing);
+    const ranked = scoreLifts(state.lifts, state, roomFloor, wantDir, targetWing);
     if (ranked.length > 0) {
+      const minTotal = ranked[0].score;
+      const nearBest = ranked.filter((r) => r.score - minTotal <= TIE_BREAK_SEC);
+      nearBest.sort((a, b) => a.walk - b.walk || a.score - b.score);
+      const top = nearBest[0];
       return {
-        best: ranked[0].lift,
-        fromOtherWing: !ranked[0].sameWing,
-        myFloor,
+        best: top.lift,
+        totalSec: top.score,
+        fromOtherWing: !top.sameWing,
+        adviseStairs: roomIdx > 0 && stairsTime < top.score,
+        stairsTime,
+        myFloor: selectedLocation === "ground" ? state.floors[0] : roomFloor,
         wantDir,
       };
     }
 
-    return { best: null, myFloor, wantDir };
+    const allReportedUnavailable = state.lifts.length > 0 && state.lifts.every((lift) => (
+      hasReport(lift) && isUnavailable(lift.direction)
+      && reportAge(lift.updated_at) < state.outage_recheck_seconds
+    ));
+    return {
+      best: null,
+      allReportedUnavailable,
+      adviseStairs: roomIdx > 0 && allReportedUnavailable,
+      stairsTime,
+      myFloor: selectedLocation === "ground" ? state.floors[0] : roomFloor,
+      wantDir,
+    };
   }
 
   function renderTopRecommendation() {
@@ -324,11 +440,15 @@
     }
 
     if (!rec.best) {
+      const title = rec.allReportedUnavailable ? "All lifts reported unavailable" : "No recent lift position";
+      const message = rec.adviseStairs
+        ? `Stairs are an option (${formatDuration(rec.stairsTime)})`
+        : rec.allReportedUnavailable ? "" : "Check the lift in person or post a new report.";
       els.recommendedCardContainer.innerHTML = `
         <div class="rec-hero-card warn">
           <div class="rec-hero-left">
-            <span class="rec-kicker">No Working Lifts</span>
-            <div class="rec-lift-name">All lifts are currently marked Lift Unavailable</div>
+            <div class="rec-lift-name">${escapeHtml(title)}</div>
+            ${message ? `<p class="muted">${escapeHtml(message)}</p>` : ""}
           </div>
         </div>
       `;
@@ -337,18 +457,19 @@
 
     const best = rec.best;
     const meta = DIRECTION_META[best.direction] || DIRECTION_META.idle;
-    const ago = formatAgo(best.updated_at);
+    const ago = formatReportAge(best.updated_at, false);
     const liftFloorText = best.floor === "G" ? "Ground (G)" : `Floor ${best.floor}`;
-    const kicker = rec.fromOtherWing
-      ? `Your wing lifts are unavailable — nearest working lift (${best.wing})`
-      : "Recommended";
+    const stairsHtml = rec.adviseStairs
+      ? `<div class="rec-stairs-tip">Stairs faster (${formatDuration(rec.stairsTime)})</div>`
+      : "";
 
     els.recommendedCardContainer.innerHTML = `
       <div class="rec-hero-card">
         <div class="rec-hero-left">
-          <span class="rec-kicker">${escapeHtml(kicker)}</span>
+          <span class="rec-kicker">Recommended</span>
           <div class="rec-lift-name">${escapeHtml(best.name)}</div>
-          <span class="freshness ${ago.cls}" data-ts="${best.updated_at}">Updated ${ago.text}</span>
+          ${stairsHtml}
+          <span class="freshness ${ago.cls}" data-ts="${best.updated_at}">${ago.text}</span>
         </div>
         <div class="rec-hero-right">
           <div class="floor-display">
@@ -358,13 +479,15 @@
         </div>
       </div>
     `;
+    return best.id;
   }
 
   function renderLiftCard(lift, bestId) {
     const meta = DIRECTION_META[lift.direction] || DIRECTION_META.idle;
-    const ago = formatAgo(lift.updated_at);
+    const reported = hasReport(lift);
     const isBest = lift.id === bestId;
-    const unavail = isUnavailable(lift.direction);
+    const unavail = reported && isUnavailable(lift.direction);
+    const ago = reported ? formatReportAge(lift.updated_at, unavail) : null;
     const maxIdx = Math.max(1, appState.floors.length - 1);
     const floorIdx = Math.max(0, appState.floors.indexOf(lift.floor));
     const pct = Math.max(8, Math.round((floorIdx / maxIdx) * 100));
@@ -375,10 +498,10 @@
           <div>
             <div class="lift-name">${escapeHtml(lift.name)}</div>
           </div>
-          ${isBest ? `<span class="best-pill">Recommended</span>` : ""}
+          <span class="best-pill${isBest ? "" : " hidden"}">Recommended</span>
         </div>
 
-        <div class="lift-middle">
+        ${reported ? `<div class="lift-middle">
           <div class="floor-display">
             <span class="floor-prefix">Floor</span>
             <span class="floor-number">${escapeHtml(lift.floor)}</span>
@@ -388,57 +511,71 @@
 
         <div class="floor-rail" aria-hidden="true">
           <div class="floor-rail-fill" style="width: ${pct}%"></div>
-        </div>
+        </div>` : ""}
 
         ${lift.note ? `<div class="lift-note">“${escapeHtml(lift.note)}”</div>` : ""}
 
         <div class="lift-footer">
-          <span class="freshness ${ago.cls}" data-ts="${lift.updated_at}">${ago.text}</span>
+          ${reported
+            ? `<span class="freshness ${ago.cls}" data-ts="${lift.updated_at}"${unavail ? " data-outage" : ""}>${ago.text}</span>`
+            : '<span class="freshness">No reports yet</span>'}
           <button type="button" class="update-btn" data-lift-id="${lift.id}">Update</button>
         </div>
       </article>
     `;
   }
 
-  function renderAllBlockLifts() {
-    if (!appState) return;
-    const rec = computeRecommendation(appState);
-    const bestId = rec && rec.best ? rec.best.id : null;
-    const chosenBlock = getChosenBlockName(appState);
-
-    els.allLiftsSectionTitle.textContent = `All ${chosenBlock} Lifts (${appState.lifts.length})`;
+  function renderAllBlockLifts(bestId) {
+    els.allLiftsSectionTitle.textContent = `All ${appState.building_name} Lifts (${appState.lifts.length})`;
     els.allLiftsGrid.innerHTML = appState.lifts.map((l) => renderLiftCard(l, bestId)).join("");
   }
 
   function renderAll() {
     if (!appState) return;
-    renderTopRecommendation();
-    renderAllBlockLifts();
+    renderAllBlockLifts(renderTopRecommendation());
     updateCooldownUI();
   }
 
   function refreshTicker() {
     document.querySelectorAll("[data-ts]").forEach((el) => {
       const ts = Number(el.getAttribute("data-ts"));
-      const ago = formatAgo(ts);
+      const ago = formatReportAge(ts, el.hasAttribute("data-outage"));
       el.textContent = ago.text;
       el.className = `freshness ${ago.cls}`;
     });
-    if (appState && selectedLocation) renderTopRecommendation();
+    if (appState && selectedLocation && residentProfile.configured) {
+      const bestId = renderTopRecommendation();
+      els.allLiftsGrid.querySelectorAll("article[data-lift-id]").forEach((card) => {
+        const isBest = Number(card.dataset.liftId) === bestId;
+        card.classList.toggle("recommended", isBest);
+        card.querySelector(".best-pill").classList.toggle("hidden", !isBest);
+      });
+    }
     updateCooldownUI();
   }
 
   function openReportModal(liftId) {
-    if (!appState) return;
-    const lift = appState.lifts.find((l) => l.id === liftId) || appState.lifts[0];
-    draftLiftId = lift.id;
-    draftFloor = lift.floor;
-    draftDirection = lift.direction === "maintenance" ? "unavailable" : lift.direction;
+    if (!appState || reportPending) return;
+    const lift = appState.lifts.find((l) => l.id === liftId);
+    if (!lift) return;
+    draftView = blockView;
+    selectDraftLift(lift);
     els.reportNoteInput.value = "";
     els.reportError.classList.add("hidden");
     renderReportModalControls();
     updateCooldownUI();
     els.reportModal.classList.remove("hidden");
+  }
+
+  function selectDraftLift(lift) {
+    draftLiftId = lift.id;
+    if (!hasReport(lift) || reportAge(lift.updated_at) >= appState.position_max_age_seconds) {
+      draftFloor = "";
+      draftDirection = "";
+      return;
+    }
+    draftFloor = lift.floor;
+    draftDirection = lift.direction === "maintenance" ? "unavailable" : lift.direction;
   }
 
   function renderReportModalControls() {
@@ -496,17 +633,16 @@
   }
 
   function openSettingsModal() {
-    if (!appState) return;
     const blocks = Object.keys(HOSTEL_WINGS_MAP);
-    if (!blocks.includes(appState.building_name)) {
-      blocks.unshift(appState.building_name);
+    if (!blocks.includes(blockView.block)) {
+      blocks.unshift(blockView.block);
     }
     els.profileBlockSelect.innerHTML = blocks
       .map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`)
       .join("");
     els.profileBlockSelect.value = blocks.includes(residentProfile.hostelBlock)
       ? residentProfile.hostelBlock
-      : appState.building_name;
+      : blockView.block;
 
     populateProfileWingOptions(els.profileBlockSelect.value, residentProfile.wing);
     populateProfileFloorOptions(residentProfile.floor);
@@ -514,15 +650,23 @@
     els.settingsModal.classList.remove("hidden");
   }
 
-  function applyState(newState) {
-    if (newState && typeof newState.server_time === "number") {
-      serverOffsetMs = newState.server_time * 1000 - Date.now();
+  function applyState(newState, view) {
+    if (view !== blockView || newState?.building_name !== view.block
+        || !Number.isSafeInteger(newState.revision) || !Number.isFinite(newState.server_time)) {
+      return false;
     }
-    if (newState && typeof newState.my_cooldown_remaining === "number" && newState.my_cooldown_remaining > 0) {
+    if (newState.my_cooldown_remaining > 0) {
       setCooldown(newState.my_cooldown_remaining);
     }
-    appState = newState;
-    renderAll();
+    if (!appState || newState.revision >= appState.revision) {
+      const offset = newState.server_time - performance.now() / 1000;
+      serverOffsetSec = Math.max(serverOffsetSec ?? offset, offset);
+      if (!appState || newState.revision > appState.revision) {
+        appState = newState;
+        renderAll();
+      }
+    }
+    return true;
   }
 
   function setConnectionStatus(status, text) {
@@ -530,41 +674,49 @@
     els.connectionText.textContent = text;
   }
 
-  function connectSSE() {
+  function activateBlock(block) {
     if (activeEventSource) {
       activeEventSource.close();
-      activeEventSource = null;
     }
+    const view = { block };
+    blockView = view;
+    appState = null;
+    draftView = null;
+    els.reportModal.classList.add("hidden");
+    els.recommendedCardContainer.classList.add("hidden");
+    els.recommendedCardContainer.replaceChildren();
+    els.allLiftsSectionTitle.textContent = `All ${block} Lifts`;
+    els.allLiftsGrid.textContent = "Loading lifts…";
     setConnectionStatus("connecting", "Connecting");
-    const block = encodeURIComponent(getChosenBlockName(appState));
-    const evtSource = new EventSource(`/api/events?block=${block}`);
+    loadBlockState(view);
+
+    const evtSource = new EventSource(`/api/events?block=${encodeURIComponent(block)}`);
     activeEventSource = evtSource;
 
-    evtSource.addEventListener("open", () => {
-      setConnectionStatus("live", "Live");
-    });
-
     evtSource.addEventListener("state", (event) => {
+      if (view !== blockView) return;
       try {
-        const parsed = JSON.parse(event.data);
-        applyState(parsed);
-        setConnectionStatus("live", "Live");
+        if (applyState(JSON.parse(event.data), view)) setConnectionStatus("live", "Live");
       } catch (err) {
         console.error("Failed to parse SSE state", err);
       }
     });
 
     evtSource.addEventListener("error", () => {
-      setConnectionStatus("offline", "Offline");
+      if (view === blockView) setConnectionStatus("offline", "Offline");
     });
   }
 
-  function loadBlockState() {
-    const block = encodeURIComponent(getChosenBlockName(appState));
-    return fetch(`/api/state?block=${block}`)
-      .then((r) => r.json())
-      .then(applyState)
-      .catch((err) => console.error("Initial fetch failed", err));
+  async function loadBlockState(view) {
+    try {
+      const response = await fetch(`/api/state?block=${encodeURIComponent(view.block)}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      applyState(await response.json(), view);
+    } catch (err) {
+      if (view !== blockView) return;
+      if (!appState) els.allLiftsGrid.textContent = "Couldn’t load lifts. Waiting for live updates.";
+      console.error("Initial fetch failed", err);
+    }
   }
 
   function escapeHtml(str) {
@@ -593,41 +745,45 @@
 
   els.modalLiftTabs.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-lift-tab]");
-    if (!btn) return;
-    draftLiftId = Number(btn.dataset.liftTab);
-    const lift = appState.lifts.find((l) => l.id === draftLiftId);
-    if (lift) {
-      draftFloor = lift.floor;
-      draftDirection = lift.direction === "maintenance" ? "unavailable" : lift.direction;
-    }
+    if (!btn || !draftView || reportPending) return;
+    const lift = appState.lifts.find((l) => l.id === Number(btn.dataset.liftTab));
+    if (!lift) return;
+    selectDraftLift(lift);
     renderReportModalControls();
   });
 
   els.modalFloorGrid.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-floor]");
-    if (!btn) return;
+    if (!btn || !draftView || reportPending) return;
     draftFloor = btn.dataset.floor;
     renderReportModalControls();
   });
 
   els.modalDirectionGrid.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-dir]");
-    if (!btn) return;
+    if (!btn || !draftView || reportPending) return;
     draftDirection = btn.dataset.dir;
     renderReportModalControls();
   });
 
   [els.closeReportModal, els.cancelReportBtn].forEach((btn) => {
-    btn.addEventListener("click", () => els.reportModal.classList.add("hidden"));
+    btn.addEventListener("click", () => {
+      draftView = null;
+      els.reportModal.classList.add("hidden");
+    });
   });
 
   els.reportForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (remainingCooldownSec() > 0) {
-      updateCooldownUI();
+    if (draftView !== blockView || reportPending || remainingCooldownSec() > 0) return;
+    if (!draftFloor || !draftDirection) {
+      els.reportError.textContent = "Choose the lift’s floor and status.";
+      els.reportError.classList.remove("hidden");
       return;
     }
-    els.submitReportBtn.disabled = true;
+    const view = draftView;
+    reportPending = true;
+    updateCooldownUI();
     els.reportError.classList.add("hidden");
 
     try {
@@ -638,7 +794,7 @@
           floor: draftFloor,
           direction: draftDirection,
           note: els.reportNoteInput.value.trim(),
-          block: getChosenBlockName(appState),
+          block: view.block,
         }),
       });
       const data = await res.json();
@@ -650,13 +806,19 @@
         throw new Error(data.error || "Failed to submit update");
       }
       setCooldown(data.cooldown_seconds || 10);
-      applyState(data);
-      els.reportModal.classList.add("hidden");
-      showToast("Lift updated!");
+      applyState(data, view);
+      if (view === blockView) showToast("Lift updated!");
+      if (draftView === view) {
+        draftView = null;
+        els.reportModal.classList.add("hidden");
+      }
     } catch (err) {
-      els.reportError.textContent = err.message;
-      els.reportError.classList.remove("hidden");
+      if (draftView === view) {
+        els.reportError.textContent = err.message;
+        els.reportError.classList.remove("hidden");
+      }
     } finally {
+      reportPending = false;
       updateCooldownUI();
     }
   });
@@ -685,13 +847,15 @@
       selectedLocation = "room";
     }
 
-    loadBlockState();
-    connectSSE();
+    if (residentProfile.hostelBlock !== blockView.block) {
+      activateBlock(residentProfile.hostelBlock);
+    } else {
+      renderAll();
+    }
     els.settingsModal.classList.add("hidden");
     showToast("Saved your Hostel, Wing & Floor!");
   });
 
-  loadBlockState();
-  connectSSE();
+  activateBlock(residentProfile.configured ? residentProfile.hostelBlock : "HB 4");
   setInterval(refreshTicker, 1000);
 })();

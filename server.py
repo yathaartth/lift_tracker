@@ -38,6 +38,8 @@ def make_default_lifts(block: str = DEFAULT_BUILDING_NAME) -> list[dict[str, Any
 DEFAULT_LIFTS = make_default_lifts(DEFAULT_BUILDING_NAME)
 
 RATE_LIMIT_SECONDS = 10.0
+POSITION_MAX_AGE_SECONDS = 120
+OUTAGE_RECHECK_SECONDS = 30 * 60
 MAX_SSE_CLIENTS = 200
 MAX_BODY_BYTES = 16384
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -201,6 +203,7 @@ class LiftStore:
                     (json.dumps(default_block),),
                 )
 
+            conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('state_revision', '0')")
             self._ensure_block_lifts(conn, default_block)
             conn.commit()
 
@@ -256,7 +259,8 @@ class LiftStore:
                 dict(row)
                 for row in conn.execute(
                     """
-                    SELECT id, name, wing, zone, floor, direction, crowd, note, updated_at, report_count
+                    SELECT id, name, wing, zone, floor, direction, crowd, note,
+                           CASE WHEN report_count > 0 THEN updated_at END AS updated_at, report_count
                     FROM block_lifts
                     WHERE block = ?
                     ORDER BY id ASC
@@ -277,14 +281,21 @@ class LiftStore:
                     (active_block,),
                 ).fetchall()
             ]
-        return {
-            "building_name": active_block,
-            "floors": json.loads(floors_row["value"]) if floors_row else list(DEFAULT_FLOORS),
-            "lifts": lifts,
-            "history": history,
-            "server_time": time.time(),
-            "cooldown_seconds": int(RATE_LIMIT_SECONDS),
-        }
+            revision = conn.execute("SELECT value FROM settings WHERE key = 'state_revision'").fetchone()
+            return {
+                "building_name": active_block,
+                "floors": json.loads(floors_row["value"]) if floors_row else list(DEFAULT_FLOORS),
+                "lifts": lifts,
+                "history": history,
+                "revision": int(revision["value"]),
+                "server_time": time.time(),
+                "cooldown_seconds": int(RATE_LIMIT_SECONDS),
+                "position_max_age_seconds": POSITION_MAX_AGE_SECONDS,
+                "outage_recheck_seconds": OUTAGE_RECHECK_SECONDS,
+            }
+
+    def _advance_revision(self, conn: sqlite3.Connection) -> None:
+        conn.execute("UPDATE settings SET value = CAST(value AS INTEGER) + 1 WHERE key = 'state_revision'")
 
     def update_lift(
         self,
@@ -308,8 +319,6 @@ class LiftStore:
                 f"Invalid crowd level '{crowd}'. Expected one of {sorted(VALID_CROWD_LEVELS)}."
             )
         clean_note = sanitize_text(note, 80)
-        now = time.time()
-
         with self._lock, self._connect() as conn:
             building_row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'building_name'"
@@ -327,6 +336,7 @@ class LiftStore:
             if lift_row is None:
                 raise KeyError(f"Lift {lift_id} not found.")
 
+            now = time.time()
             conn.execute(
                 """
                 UPDATE block_lifts
@@ -352,6 +362,7 @@ class LiftStore:
                     now,
                 ),
             )
+            self._advance_revision(conn)
             conn.commit()
         return self.get_state(block=active_block)
 
@@ -421,8 +432,92 @@ class LiftStore:
                         "UPDATE block_lifts SET wing = ? WHERE block = ? AND id = ?",
                         (clean_wing, active_block, lift_id),
                     )
+            self._advance_revision(conn)
             conn.commit()
         return self.get_state(block=active_block)
+
+
+CORRIDOR_ROOMS_PER_WING = 30.0
+CORRIDOR_CURVE = 10.0
+ENTRANCE_X = CORRIDOR_ROOMS_PER_WING + CORRIDOR_CURVE / 2.0  # 35.0
+T_FLIGHT = 3.0
+T_STOP = 8.0
+P_STOP = 0.2
+T_EFF = T_FLIGHT + P_STOP * T_STOP  # 4.6 s per floor
+T_WAKE = 5.0
+T_WALK = 2.5
+ALPHA_OVERSHOOT = 0.4
+STALE_GRACE_SEC = 60.0
+STALE_LAMBDA = 0.3
+TIE_BREAK_SEC = 10.0
+T_STAIRS_UP = 12.0    # Moderate 21yo student with 3 kg backpack climbing up (s/floor)
+T_STAIRS_DOWN = 8.0   # Moderate 21yo student with 3 kg backpack climbing down (s/floor)
+
+
+def _lift_corridor_x(lift: dict[str, Any]) -> float:
+    """Return 1D corridor coordinate for a lift (CF=0, CN=30, DN=40, DF=70)."""
+    wing_lower = lift.get("wing", "").lower()
+    name_lower = lift.get("name", "").lower()
+    is_d_wing = "d wing" in wing_lower or "d wing" in name_lower or lift.get("id") in (3, 4)
+    is_marina = "marina" in name_lower or lift.get("zone") == "Far End" or lift.get("id") in (2, 4)
+    if is_d_wing:
+        return (CORRIDOR_ROOMS_PER_WING * 2 + CORRIDOR_CURVE) if is_marina else (CORRIDOR_ROOMS_PER_WING + CORRIDOR_CURVE)
+    return 0.0 if is_marina else CORRIDOR_ROOMS_PER_WING
+
+
+def _room_corridor_x(wing: str, near_end: str = "", room_pos: float | None = None) -> float:
+    """Return 1D corridor coordinate for the student's room."""
+    if room_pos is not None:
+        p = max(0.0, min(CORRIDOR_ROOMS_PER_WING, float(room_pos)))
+    elif near_end == "nitte":
+        p = 5.0
+    elif near_end == "marina":
+        p = 25.0
+    else:
+        p = 15.0
+
+    wing_lower = wing.strip().lower()
+    if "d wing" in wing_lower:
+        return CORRIDOR_ROOMS_PER_WING + CORRIDOR_CURVE + p
+    return CORRIDOR_ROOMS_PER_WING - p
+
+
+def _project_lift(direction: str, floor_idx: float, walk_in: float, top_idx: float) -> tuple[str, float]:
+    """Project lift position forward by walk_in; clamp at 0 or N as IDLE."""
+    if direction == "idle":
+        return "idle", floor_idx
+    moves = walk_in / T_EFF
+    if direction == "up":
+        projected = floor_idx + moves
+        if projected >= top_idx:
+            return "idle", top_idx
+        return "up", projected
+    projected = floor_idx - moves
+    if projected <= 0.0:
+        return "idle", 0.0
+    return "down", projected
+
+
+def _floors_to_reach(proj_state: str, l_prime: float, call_f: float, want_dir: str, top_idx: float) -> float:
+    """Calculate expected floors D the lift must travel to reach call_f heading want_dir."""
+    if proj_state == "idle":
+        return abs(l_prime - call_f)
+    if want_dir == "up" and proj_state == "up" and l_prime <= call_f:
+        return call_f - l_prime
+    if want_dir == "down" and proj_state == "down" and l_prime >= call_f:
+        return l_prime - call_f
+
+    m = max(l_prime, call_f)
+    t_up = m + ALPHA_OVERSHOOT * (top_idx - m)
+
+    if proj_state == "up" and want_dir == "down":
+        return (t_up - l_prime) + (t_up - call_f)
+    if proj_state == "down" and want_dir == "up":
+        return l_prime + call_f
+    if proj_state == "up" and want_dir == "up":
+        return (t_up - l_prime) + t_up + call_f
+    # proj_state == "down" and want_dir == "down" and l_prime < call_f
+    return l_prime + t_up + (t_up - call_f)
 
 
 def score_lifts(
@@ -433,48 +528,52 @@ def score_lifts(
     user_wing: str = "",
     location: str = "ground",
     near_end: str = "",
+    room_pos: float | None = None,
     now_sec: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Rank all working lifts together for a student at my_floor wanting to go want_dir."""
+    """Score all available lifts by total door-to-door time (walk + wait + ride + staleness)."""
     if my_floor not in floors:
         return []
-    my_idx = floors.index(my_floor)
+    room_floor_idx = float(floors.index(my_floor))
+    top_idx = float(max(1, len(floors) - 1))
+    call_f = 0.0 if location == "ground" else room_floor_idx
     ts = time.time() if now_sec is None else now_sec
+
+    room_x = _room_corridor_x(user_wing, near_end=near_end, room_pos=room_pos)
+    start_x = ENTRANCE_X if location == "ground" else room_x
+    end_x = room_x if location == "ground" else ENTRANCE_X
     wing_lower = user_wing.strip().lower()
+
+    working = [
+        lift for lift in lifts
+        if lift["direction"] not in ("unavailable", "maintenance")
+        and lift["floor"] in floors
+        and lift["report_count"] > 0
+        and lift["updated_at"] is not None
+        and ts - lift["updated_at"] < POSITION_MAX_AGE_SECONDS
+    ]
+    if not working:
+        return []
+
+    ages = [max(0.0, ts - float(l["updated_at"])) for l in working]
+
     ranked: list[dict[str, Any]] = []
+    for lift, age_sec in zip(working, ages):
+        lift_x = _lift_corridor_x(lift)
+        walk_in = T_WALK * abs(start_x - lift_x)
+        walk_out = T_WALK * abs(lift_x - end_x)
+        walk_total = walk_in + walk_out
+        ride_time = room_floor_idx * T_EFF
 
-    for lift in lifts:
-        direction = lift["direction"]
-        if direction in ("unavailable", "maintenance"):
-            continue
-        lift_idx = floors.index(lift["floor"])
-        dist = abs(lift_idx - my_idx)
-        age_sec = max(0.0, ts - float(lift["updated_at"]))
-
-        score = dist * 10.0
-        if direction == "idle":
-            score += 2.0
-        elif want_dir == "up":
-            if direction == "up" and lift_idx <= my_idx:
-                score -= 5.0
-            elif direction == "up" and lift_idx > my_idx:
-                score += 25.0
-            elif direction == "down" and lift_idx >= my_idx:
-                score += 12.0
-            else:
-                score += 20.0
+        lift_idx = float(floors.index(lift["floor"]))
+        proj_state, l_prime = _project_lift(lift["direction"], lift_idx, walk_in, top_idx)
+        d_floors = _floors_to_reach(proj_state, l_prime, call_f, want_dir, top_idx)
+        if proj_state == "idle":
+            wait = d_floors * T_FLIGHT + T_WAKE
         else:
-            if direction == "down" and lift_idx >= my_idx:
-                score -= 5.0
-            elif direction == "down" and lift_idx < my_idx:
-                score += 25.0
-            elif direction == "up" and lift_idx <= my_idx:
-                score += 12.0
-            else:
-                score += 20.0
-
-        if want_dir == "up" and lift.get("zone") == "Near Entrance":
-            score -= 1.0
+            wait = d_floors * T_EFF
+        stale_pen = STALE_LAMBDA * max(0.0, age_sec - STALE_GRACE_SEC)
+        total = walk_total + wait + ride_time + stale_pen
 
         lift_wing_lower = lift.get("wing", "").lower()
         same_wing = True
@@ -483,23 +582,18 @@ def score_lifts(
                 lift_wing_lower == wing_lower
                 or lift_wing_lower.endswith(f" {wing_lower}")
             )
-            if not same_wing:
-                score += 15.0 if location == "ground" else 35.0
-            elif location == "room" and near_end in ("nitte", "marina"):
-                lift_name_lower = lift.get("name", "").lower()
-                is_marina = "marina" in lift_name_lower or lift.get("zone") == "Far End"
-                is_nitte = "nitte" in lift_name_lower or lift.get("zone") == "Near Entrance"
-                if near_end == "nitte" and is_marina:
-                    score += 12.0
-                elif near_end == "marina" and is_nitte:
-                    score += 12.0
 
-        if age_sec > 300.0:
-            score += min(30.0, (age_sec - 300.0) / 30.0)
+        ranked.append(
+            {
+                "lift": lift,
+                "score": round(total, 2),
+                "walk": round(walk_total, 2),
+                "wait": round(wait, 2),
+                "same_wing": same_wing,
+            }
+        )
 
-        ranked.append({"lift": lift, "score": score, "same_wing": same_wing})
-
-    ranked.sort(key=lambda item: item["score"])
+    ranked.sort(key=lambda item: (item["score"], item["walk"]))
     return ranked
 
 
@@ -509,31 +603,62 @@ def recommend_lift(
     location: str,
     saved_floor: str,
     near_end: str = "",
+    room_pos: float | None = None,
     now_sec: float | None = None,
 ) -> dict[str, Any]:
-    """Choose the best lift across all 4 lifts for a student's wing and Ground/Room choice."""
+    """Choose the best lift across all 4 lifts using total door-to-door time + 10s walk tie-break."""
     floors = state["floors"]
-    my_floor = floors[0] if location == "ground" else (saved_floor if saved_floor in floors else floors[0])
+    room_floor = saved_floor if saved_floor in floors else floors[0]
     want_dir = "up" if location == "ground" else "down"
 
     ranked = score_lifts(
         state["lifts"],
         floors,
-        my_floor,
+        room_floor,
         want_dir,
         user_wing=wing,
         location=location,
         near_end=near_end,
+        room_pos=room_pos,
         now_sec=now_sec,
     )
+    stairs_rate = T_STAIRS_UP if location == "ground" else T_STAIRS_DOWN
     if not ranked:
-        return {"best": None, "score": None, "from_other_wing": False, "ranked": []}
+        ts = time.time() if now_sec is None else now_sec
+        lifts = state["lifts"]
+        all_reported_unavailable = bool(lifts) and all(
+            lift["direction"] in ("unavailable", "maintenance")
+            and lift["report_count"] > 0
+            and lift["updated_at"] is not None
+            and ts - lift["updated_at"] < OUTAGE_RECHECK_SECONDS
+            for lift in lifts
+        )
+        return {
+            "best": None,
+            "score": None,
+            "from_other_wing": False,
+            "advise_stairs": floors.index(room_floor) > 0 and all_reported_unavailable,
+            "stairs_time": floors.index(room_floor) * stairs_rate,
+            "ranked": [],
+        }
 
-    top = ranked[0]
+    # 10s tie-break: among candidates within TIE_BREAK_SEC of the lowest Total, pick least walking
+    min_total = ranked[0]["score"]
+    near_best = [r for r in ranked if r["score"] - min_total <= TIE_BREAK_SEC]
+    top = min(near_best, key=lambda r: (r["walk"], r["score"]))
+    if top is not ranked[0]:
+        ranked = [top] + [r for r in ranked if r is not top]
+
+    room_idx = floors.index(room_floor)
+    stairs_time = round(room_idx * stairs_rate, 2)
+    advise_stairs = room_idx > 0 and stairs_time < top["score"]
+
     return {
         "best": top["lift"],
         "score": top["score"],
         "from_other_wing": not top["same_wing"],
+        "advise_stairs": advise_stairs,
+        "stairs_time": stairs_time,
         "ranked": ranked,
     }
 
@@ -781,11 +906,21 @@ def make_handler(
     return LiftTrackerHandler
 
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that suppresses benign client-disconnect tracebacks."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = __import__("sys").exc_info()
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def run_server(host: str = "0.0.0.0", port: int = 8000, db_path: Path | str = DEFAULT_DB_PATH) -> None:
     store = LiftStore(db_path=db_path)
     broker = EventBroker()
     handler = make_handler(store, broker)
-    server = ThreadingHTTPServer((host, port), handler)
+    server = QuietThreadingHTTPServer((host, port), handler)
     print(f"Lift Tracker running at http://localhost:{port} (listening on {host}:{port})")
     try:
         server.serve_forever()

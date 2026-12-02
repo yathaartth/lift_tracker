@@ -356,6 +356,12 @@ h2 {
   font-weight: 800;
 }
 
+.rec-stairs-tip {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--up);
+}
+
 .rec-hero-right {
   display: flex;
   align-items: center;

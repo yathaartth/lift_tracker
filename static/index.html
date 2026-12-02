@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lift Tracker</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Clean Navbar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">⇅</div>
+        <div>
+          <h1>Lift Tracker</h1>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="connectionBadge" class="conn-badge connecting" title="Live sync status">
+          <span class="dot"></span>
+          <span id="connectionText">Connecting</span>
+        </span>
+        <button id="themeToggleBtn" class="icon-circle-btn" type="button" aria-label="Toggle light and dark theme" title="Switch theme">
+          🌙
+        </button>
+        <button id="openSettingsBtn" class="icon-circle-btn" type="button" aria-label="My hostel and floor settings" title="My Hostel & Floor Settings">
+          ⚙
+        </button>
+      </div>
+    </header>
+
+    <!-- 1. TOP CARD: 2 Major Bold Options (Ground / Room) -> Recommendation -->
+    <section class="recommended-section" aria-label="Choose Ground or Room for lift recommendation">
+      <div class="rec-header">
+        <div>
+          <h2>Where are you right now?</h2>
+        </div>
+      </div>
+
+      <div class="mode-choice-grid" role="group" aria-label="Current location">
+        <button type="button" id="chooseGroundBtn" class="mode-choice-btn" data-location="ground">
+          <span class="mode-choice-title">Ground</span>
+        </button>
+        <button type="button" id="chooseRoomBtn" class="mode-choice-btn" data-location="room">
+          <span class="mode-choice-title">Room</span>
+        </button>
+      </div>
+
+      <div id="recommendedCardContainer" class="rec-card-wrap hidden"></div>
+    </section>
+
+    <!-- 2. ALL LIFTS OF CHOSEN HOSTEL BLOCK -->
+    <section aria-label="All lifts in your chosen hostel block">
+      <div class="section-head">
+        <div>
+          <h2 id="allLiftsSectionTitle">All HB 4 Lifts (4)</h2>
+          <span class="muted">Update any 1 lift every 10 seconds</span>
+        </div>
+        <span id="cooldownHint" class="cooldown-hint hidden"></span>
+      </div>
+      <div id="allLiftsGrid" class="lifts-grid"></div>
+    </section>
+  </div>
+
+  <!-- Quick Report Modal -->
+  <div id="reportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reportModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="reportModalTitle">Update Lift</h3>
+        <button id="closeReportModal" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <form id="reportForm">
+        <div class="form-group">
+          <label>Lift</label>
+          <div id="modalLiftTabs" class="chip-grid"></div>
+        </div>
+
+        <div class="form-group">
+          <label>Floor <span class="muted">(Ground + 1–12)</span></label>
+          <div id="modalFloorGrid" class="floor-grid"></div>
+        </div>
+
+        <div class="form-group">
+          <label>Status</label>
+          <div id="modalDirectionGrid" class="dir-grid">
+            <button type="button" class="dir-btn up" data-dir="up">▲ Going Up</button>
+            <button type="button" class="dir-btn down" data-dir="down">▼ Going Down</button>
+            <button type="button" class="dir-btn idle" data-dir="idle">● Idle</button>
+            <button type="button" class="dir-btn warn" data-dir="unavailable">⚠ Lift Unavailable</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="reportNoteInput">Note <span class="muted">(optional)</span></label>
+          <input id="reportNoteInput" type="text" maxlength="80" placeholder="e.g. Crowded, door issue" />
+        </div>
+
+        <div id="reportError" class="error-text hidden"></div>
+
+        <div class="modal-actions">
+          <button type="button" id="cancelReportBtn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" id="submitReportBtn" class="btn btn-primary">Post Update</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Settings Modal (My Hostel, Wing & Floor) -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settingsModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="settingsModalTitle">My Hostel &amp; Floor</h3>
+        <button id="closeSettingsModal" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+
+      <form id="profileForm">
+        <p class="muted settings-note">Saved permanently in this browser so you only set it once.</p>
+
+        <div class="form-group">
+          <label for="profileBlockSelect">1. Hostel Block</label>
+          <select id="profileBlockSelect" class="select-input" required></select>
+        </div>
+
+        <div class="form-group">
+          <label for="profileWingSelect">2. Wing</label>
+          <select id="profileWingSelect" class="select-input" required></select>
+        </div>
+
+        <div class="form-group">
+          <label for="profileFloorSelect">3. Floor</label>
+          <select id="profileFloorSelect" class="select-input" required></select>
+        </div>
+
+        <div class="form-group">
+          <label for="profileEndSelect">4. Near Which End?</label>
+          <select id="profileEndSelect" class="select-input" required>
+            <option value="nitte">Nitte End</option>
+            <option value="marina">Marina End</option>
+          </select>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" id="cancelProfileBtn" class="btn btn-ghost">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save My Details</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

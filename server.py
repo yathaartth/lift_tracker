@@ -15,7 +15,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -25,12 +25,17 @@ VALID_DIRECTIONS = {"up", "down", "idle", "unavailable", "maintenance"}
 VALID_CROWD_LEVELS = {"", "empty", "moderate", "crowded"}
 DEFAULT_FLOORS = ["G", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
 DEFAULT_BUILDING_NAME = "HB 4"
-DEFAULT_LIFTS = [
-    {"id": 1, "name": "HB 4 C Wing Nitte End Lift", "wing": "HB 4 C Wing", "zone": "Near Entrance"},
-    {"id": 2, "name": "HB 4 C Wing Marina End Lift", "wing": "HB 4 C Wing", "zone": "Far End"},
-    {"id": 3, "name": "HB 4 D Wing Nitte End Lift", "wing": "HB 4 D Wing", "zone": "Near Entrance"},
-    {"id": 4, "name": "HB 4 D Wing Marina End Lift", "wing": "HB 4 D Wing", "zone": "Far End"},
-]
+def make_default_lifts(block: str = DEFAULT_BUILDING_NAME) -> list[dict[str, Any]]:
+    """Build the 4 standard lifts for a hostel block."""
+    return [
+        {"id": 1, "name": f"{block} C Wing Nitte End Lift", "wing": f"{block} C Wing", "zone": "Near Entrance"},
+        {"id": 2, "name": f"{block} C Wing Marina End Lift", "wing": f"{block} C Wing", "zone": "Far End"},
+        {"id": 3, "name": f"{block} D Wing Nitte End Lift", "wing": f"{block} D Wing", "zone": "Near Entrance"},
+        {"id": 4, "name": f"{block} D Wing Marina End Lift", "wing": f"{block} D Wing", "zone": "Far End"},
+    ]
+
+
+DEFAULT_LIFTS = make_default_lifts(DEFAULT_BUILDING_NAME)
 
 RATE_LIMIT_SECONDS = 10.0
 MAX_SSE_CLIENTS = 200
@@ -87,31 +92,33 @@ class EventBroker:
     def __init__(self, max_clients: int = MAX_SSE_CLIENTS) -> None:
         self.max_clients = max_clients
         self._lock = threading.Lock()
-        self._subscribers: set[queue.Queue[str]] = set()
+        self._subscribers: dict[queue.Queue[str], str] = {}
 
-    def subscribe(self) -> queue.Queue[str] | None:
+    def subscribe(self, block: str = DEFAULT_BUILDING_NAME) -> queue.Queue[str] | None:
         q: queue.Queue[str] = queue.Queue(maxsize=64)
         with self._lock:
             if len(self._subscribers) >= self.max_clients:
                 return None
-            self._subscribers.add(q)
+            self._subscribers[q] = block
         return q
 
     def unsubscribe(self, q: queue.Queue[str]) -> None:
         with self._lock:
-            self._subscribers.discard(q)
+            self._subscribers.pop(q, None)
 
-    def publish(self, event: str, payload: Any) -> None:
+    def publish(self, event: str, payload: Any, block: str | None = None) -> None:
         message = f"event: {event}\ndata: {json.dumps(payload)}\n\n"
         with self._lock:
             dead: list[queue.Queue[str]] = []
-            for q in self._subscribers:
+            for q, sub_block in self._subscribers.items():
+                if block is not None and sub_block != block:
+                    continue
                 try:
                     q.put_nowait(message)
                 except queue.Full:
                     dead.append(q)
             for q in dead:
-                self._subscribers.discard(q)
+                self._subscribers.pop(q, None)
 
 
 class LiftStore:
@@ -136,8 +143,9 @@ class LiftStore:
                     value TEXT NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS lifts (
-                    id INTEGER PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS block_lifts (
+                    block TEXT NOT NULL,
+                    id INTEGER NOT NULL,
                     name TEXT NOT NULL,
                     wing TEXT NOT NULL DEFAULT '',
                     zone TEXT NOT NULL DEFAULT '',
@@ -146,11 +154,13 @@ class LiftStore:
                     crowd TEXT NOT NULL DEFAULT '',
                     note TEXT NOT NULL DEFAULT '',
                     updated_at REAL NOT NULL,
-                    report_count INTEGER NOT NULL DEFAULT 0
+                    report_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (block, id)
                 );
 
                 CREATE TABLE IF NOT EXISTS history (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    block TEXT NOT NULL DEFAULT 'HB 4',
                     lift_id INTEGER NOT NULL,
                     lift_name TEXT NOT NULL,
                     wing TEXT NOT NULL DEFAULT '',
@@ -163,19 +173,14 @@ class LiftStore:
                 """
             )
 
-            lift_cols = {
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(lifts)").fetchall()
-            }
-            if "wing" not in lift_cols:
-                conn.execute("ALTER TABLE lifts ADD COLUMN wing TEXT NOT NULL DEFAULT ''")
-
             history_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(history)").fetchall()
             }
             if "wing" not in history_cols:
                 conn.execute("ALTER TABLE history ADD COLUMN wing TEXT NOT NULL DEFAULT ''")
+            if "block" not in history_cols:
+                conn.execute("ALTER TABLE history ADD COLUMN block TEXT NOT NULL DEFAULT 'HB 4'")
 
             floors_row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'floors'"
@@ -189,24 +194,41 @@ class LiftStore:
             building_row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'building_name'"
             ).fetchone()
+            default_block = json.loads(building_row["value"]) if building_row else DEFAULT_BUILDING_NAME
             if building_row is None:
                 conn.execute(
                     "INSERT INTO settings (key, value) VALUES ('building_name', ?)",
-                    (json.dumps(DEFAULT_BUILDING_NAME),),
+                    (json.dumps(default_block),),
                 )
 
-            existing_lifts = conn.execute("SELECT COUNT(*) FROM lifts").fetchone()[0]
-            if existing_lifts == 0:
-                now = time.time()
-                for lift in DEFAULT_LIFTS:
-                    conn.execute(
-                        """
-                        INSERT INTO lifts (id, name, wing, zone, floor, direction, crowd, note, updated_at, report_count)
-                        VALUES (?, ?, ?, ?, 'G', 'idle', '', '', ?, 0)
-                        """,
-                        (lift["id"], lift["name"], lift["wing"], lift["zone"], now),
-                    )
+            self._ensure_block_lifts(conn, default_block)
             conn.commit()
+
+    def _normalize_block(self, block: str | None) -> str:
+        clean = sanitize_text(block, 24) if block else ""
+        return clean or self.get_default_block()
+
+    def get_default_block(self) -> str:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'building_name'"
+            ).fetchone()
+            return json.loads(row["value"]) if row else DEFAULT_BUILDING_NAME
+
+    def _ensure_block_lifts(self, conn: sqlite3.Connection, block: str) -> None:
+        existing = conn.execute(
+            "SELECT COUNT(*) FROM block_lifts WHERE block = ?", (block,)
+        ).fetchone()[0]
+        if existing == 0:
+            now = time.time()
+            for lift in make_default_lifts(block):
+                conn.execute(
+                    """
+                    INSERT INTO block_lifts (block, id, name, wing, zone, floor, direction, crowd, note, updated_at, report_count)
+                    VALUES (?, ?, ?, ?, ?, 'G', 'idle', '', '', ?, 0)
+                    """,
+                    (block, lift["id"], lift["name"], lift["wing"], lift["zone"], now),
+                )
 
     def get_floors(self) -> list[str]:
         with self._lock, self._connect() as conn:
@@ -215,7 +237,7 @@ class LiftStore:
             ).fetchone()
             return json.loads(row["value"]) if row else list(DEFAULT_FLOORS)
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self, block: str | None = None) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
             floors_row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'floors'"
@@ -223,14 +245,23 @@ class LiftStore:
             building_row = conn.execute(
                 "SELECT value FROM settings WHERE key = 'building_name'"
             ).fetchone()
+            default_block = json.loads(building_row["value"]) if building_row else DEFAULT_BUILDING_NAME
+            active_block = sanitize_text(block, 24) if block else ""
+            if not active_block:
+                active_block = default_block
+            self._ensure_block_lifts(conn, active_block)
+            conn.commit()
+
             lifts = [
                 dict(row)
                 for row in conn.execute(
                     """
                     SELECT id, name, wing, zone, floor, direction, crowd, note, updated_at, report_count
-                    FROM lifts
+                    FROM block_lifts
+                    WHERE block = ?
                     ORDER BY id ASC
-                    """
+                    """,
+                    (active_block,),
                 ).fetchall()
             ]
             history = [
@@ -239,13 +270,15 @@ class LiftStore:
                     """
                     SELECT id, lift_id, lift_name, wing, floor, direction, crowd, note, reported_at
                     FROM history
+                    WHERE block = ?
                     ORDER BY id DESC
                     LIMIT 15
-                    """
+                    """,
+                    (active_block,),
                 ).fetchall()
             ]
         return {
-            "building_name": json.loads(building_row["value"]) if building_row else DEFAULT_BUILDING_NAME,
+            "building_name": active_block,
             "floors": json.loads(floors_row["value"]) if floors_row else list(DEFAULT_FLOORS),
             "lifts": lifts,
             "history": history,
@@ -260,6 +293,7 @@ class LiftStore:
         direction: str,
         crowd: str = "",
         note: str = "",
+        block: str | None = None,
     ) -> dict[str, Any]:
         floors = self.get_floors()
         if floor not in floors:
@@ -277,26 +311,37 @@ class LiftStore:
         now = time.time()
 
         with self._lock, self._connect() as conn:
+            building_row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'building_name'"
+            ).fetchone()
+            default_block = json.loads(building_row["value"]) if building_row else DEFAULT_BUILDING_NAME
+            active_block = sanitize_text(block, 24) if block else ""
+            if not active_block:
+                active_block = default_block
+            self._ensure_block_lifts(conn, active_block)
+
             lift_row = conn.execute(
-                "SELECT id, name, wing FROM lifts WHERE id = ?", (lift_id,)
+                "SELECT id, name, wing FROM block_lifts WHERE block = ? AND id = ?",
+                (active_block, lift_id),
             ).fetchone()
             if lift_row is None:
                 raise KeyError(f"Lift {lift_id} not found.")
 
             conn.execute(
                 """
-                UPDATE lifts
+                UPDATE block_lifts
                 SET floor = ?, direction = ?, crowd = ?, note = ?, updated_at = ?, report_count = report_count + 1
-                WHERE id = ?
+                WHERE block = ? AND id = ?
                 """,
-                (floor, normalized_dir, crowd, clean_note, now, lift_id),
+                (floor, normalized_dir, crowd, clean_note, now, active_block, lift_id),
             )
             conn.execute(
                 """
-                INSERT INTO history (lift_id, lift_name, wing, floor, direction, crowd, note, reported_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO history (block, lift_id, lift_name, wing, floor, direction, crowd, note, reported_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    active_block,
                     lift_id,
                     lift_row["name"],
                     lift_row["wing"],
@@ -308,7 +353,7 @@ class LiftStore:
                 ),
             )
             conn.commit()
-        return self.get_state()
+        return self.get_state(block=active_block)
 
     def update_config(
         self,
@@ -318,14 +363,22 @@ class LiftStore:
         lift_wings: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
+            building_row = conn.execute(
+                "SELECT value FROM settings WHERE key = 'building_name'"
+            ).fetchone()
+            active_block = json.loads(building_row["value"]) if building_row else DEFAULT_BUILDING_NAME
+
             if building_name is not None:
                 clean_name = sanitize_text(building_name, 60)
                 if not clean_name:
                     raise ValueError("Building name cannot be empty.")
+                active_block = clean_name
                 conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value) VALUES ('building_name', ?)",
                     (json.dumps(clean_name),),
                 )
+
+            self._ensure_block_lifts(conn, active_block)
 
             if floors is not None:
                 cleaned_floors = [sanitize_text(f, 8) for f in floors]
@@ -345,7 +398,7 @@ class LiftStore:
                 fallback = unique_floors[0]
                 placeholders = ",".join("?" for _ in unique_floors)
                 conn.execute(
-                    f"UPDATE lifts SET floor = ? WHERE floor NOT IN ({placeholders})",
+                    f"UPDATE block_lifts SET floor = ? WHERE floor NOT IN ({placeholders})",
                     [fallback, *unique_floors],
                 )
 
@@ -356,8 +409,8 @@ class LiftStore:
                     if not clean_lift_name:
                         raise ValueError(f"Lift {lift_id} name cannot be empty.")
                     conn.execute(
-                        "UPDATE lifts SET name = ? WHERE id = ?",
-                        (clean_lift_name, lift_id),
+                        "UPDATE block_lifts SET name = ? WHERE block = ? AND id = ?",
+                        (clean_lift_name, active_block, lift_id),
                     )
 
             if lift_wings is not None:
@@ -365,11 +418,11 @@ class LiftStore:
                     lift_id = int(raw_id)
                     clean_wing = sanitize_text(raw_wing, 36)
                     conn.execute(
-                        "UPDATE lifts SET wing = ? WHERE id = ?",
-                        (clean_wing, lift_id),
+                        "UPDATE block_lifts SET wing = ? WHERE block = ? AND id = ?",
+                        (clean_wing, active_block, lift_id),
                     )
             conn.commit()
-        return self.get_state()
+        return self.get_state(block=active_block)
 
 
 def score_lifts(
@@ -570,8 +623,8 @@ def make_handler(
             self.end_headers()
             self.wfile.write(content)
 
-        def _handle_sse(self) -> None:
-            sub = broker.subscribe()
+        def _handle_sse(self, block: str) -> None:
+            sub = broker.subscribe(block)
             if sub is None:
                 self._send_json(
                     HTTPStatus.SERVICE_UNAVAILABLE,
@@ -587,7 +640,7 @@ def make_handler(
             self.end_headers()
 
             try:
-                initial = f"event: state\ndata: {json.dumps(store.get_state())}\n\n"
+                initial = f"event: state\ndata: {json.dumps(store.get_state(block=block))}\n\n"
                 self.wfile.write(initial.encode("utf-8"))
                 self.wfile.flush()
                 while True:
@@ -606,17 +659,20 @@ def make_handler(
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
+            raw_block = qs.get("block", [""])[0]
+            block = sanitize_text(raw_block, 24) if raw_block else store.get_default_block()
 
             if path == "/api/health":
                 self._send_json(HTTPStatus.OK, {"status": "ok", "time": time.time()})
                 return
             if path == "/api/state":
-                state = store.get_state()
+                state = store.get_state(block=block)
                 state["my_cooldown_remaining"] = limiter.remaining(self._client_key())
                 self._send_json(HTTPStatus.OK, state)
                 return
             if path == "/api/events":
-                self._handle_sse()
+                self._handle_sse(block)
                 return
             if path == "/":
                 self._serve_static("index.html")
@@ -629,6 +685,8 @@ def make_handler(
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            qs = parse_qs(parsed.query)
+            query_block = qs.get("block", [""])[0]
 
             if path.startswith("/api/lifts/") and path.endswith("/report"):
                 parts = path.strip("/").split("/")
@@ -643,6 +701,7 @@ def make_handler(
                     direction = sanitize_text(payload.get("direction", ""), 20).lower()
                     crowd = sanitize_text(payload.get("crowd", ""), 20).lower()
                     note = str(payload.get("note", ""))
+                    req_block = sanitize_text(payload.get("block") or query_block, 24) or None
 
                     # Validate inputs before consuming rate-limit slot
                     floors = store.get_floors()
@@ -675,6 +734,7 @@ def make_handler(
                         direction=direction,
                         crowd=crowd,
                         note=note,
+                        block=req_block,
                     )
                 except KeyError as exc:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
@@ -683,7 +743,7 @@ def make_handler(
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
 
-                broker.publish("state", state)
+                broker.publish("state", state, block=state["building_name"])
                 state["my_cooldown_remaining"] = RATE_LIMIT_SECONDS
                 self._send_json(HTTPStatus.OK, state)
                 return
@@ -712,7 +772,7 @@ def make_handler(
                 except (ValueError, TypeError) as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                     return
-                broker.publish("state", state)
+                broker.publish("state", state, block=state["building_name"])
                 self._send_json(HTTPStatus.OK, state)
                 return
 

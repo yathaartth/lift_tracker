@@ -9,18 +9,19 @@
 
   const PROFILE_KEY = "lt_resident_profile_v1";
   const HOSTEL_WINGS_MAP = {
-    "HB 1": ["A Wing", "B Wing"],
-    "HB 2": ["A Wing", "B Wing"],
-    "HB 3": ["A Wing", "B Wing"],
+    "HB 1": ["C Wing", "D Wing"],
+    "HB 2": ["C Wing", "D Wing"],
+    "HB 3": ["C Wing", "D Wing"],
     "HB 4": ["C Wing", "D Wing"],
-    "HB 5": ["A Wing", "B Wing"],
-    "HB 6": ["A Wing", "B Wing"],
+    "HB 5": ["C Wing", "D Wing"],
+    "HB 6": ["C Wing", "D Wing"],
   };
 
   let appState = null;
   let serverOffsetMs = 0;
   let selectedLocation = null; // null until user picks "ground" or "room"
   let cooldownUntilMs = 0;
+  let activeEventSource = null;
 
   let residentProfile = loadProfile();
 
@@ -373,7 +374,6 @@
         <div class="lift-top">
           <div>
             <div class="lift-name">${escapeHtml(lift.name)}</div>
-            <div class="lift-wing">${escapeHtml(lift.wing)}${lift.zone ? ` • ${escapeHtml(lift.zone)}` : ""}</div>
           </div>
           ${isBest ? `<span class="best-pill">Recommended</span>` : ""}
         </div>
@@ -531,8 +531,14 @@
   }
 
   function connectSSE() {
+    if (activeEventSource) {
+      activeEventSource.close();
+      activeEventSource = null;
+    }
     setConnectionStatus("connecting", "Connecting");
-    const evtSource = new EventSource("/api/events");
+    const block = encodeURIComponent(getChosenBlockName(appState));
+    const evtSource = new EventSource(`/api/events?block=${block}`);
+    activeEventSource = evtSource;
 
     evtSource.addEventListener("open", () => {
       setConnectionStatus("live", "Live");
@@ -551,6 +557,14 @@
     evtSource.addEventListener("error", () => {
       setConnectionStatus("offline", "Offline");
     });
+  }
+
+  function loadBlockState() {
+    const block = encodeURIComponent(getChosenBlockName(appState));
+    return fetch(`/api/state?block=${block}`)
+      .then((r) => r.json())
+      .then(applyState)
+      .catch((err) => console.error("Initial fetch failed", err));
   }
 
   function escapeHtml(str) {
@@ -624,6 +638,7 @@
           floor: draftFloor,
           direction: draftDirection,
           note: els.reportNoteInput.value.trim(),
+          block: getChosenBlockName(appState),
         }),
       });
       const data = await res.json();
@@ -670,16 +685,13 @@
       selectedLocation = "room";
     }
 
-    renderAll();
+    loadBlockState();
+    connectSSE();
     els.settingsModal.classList.add("hidden");
     showToast("Saved your Hostel, Wing & Floor!");
   });
 
-  fetch("/api/state")
-    .then((r) => r.json())
-    .then(applyState)
-    .catch((err) => console.error("Initial fetch failed", err));
-
+  loadBlockState();
   connectSSE();
   setInterval(refreshTicker, 1000);
 })();

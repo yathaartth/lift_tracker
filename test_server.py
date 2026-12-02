@@ -291,6 +291,28 @@ class LiftTrackerTests(unittest.TestCase):
         rec11_marina = recommend_lift(state, wing="C Wing", location="room", saved_floor="4", near_end="marina", now_sec=state["server_time"])
         self.assertEqual(rec11_marina["best"]["name"], "HB 4 C Wing Marina End Lift")
 
+    def test_multi_block_lifts_isolated_and_named_per_block(self) -> None:
+        status, hb2, _ = self._request("GET", "/api/state?block=HB%202")
+        self.assertEqual(status, 200)
+        self.assertEqual(hb2["building_name"], "HB 2")
+        self.assertEqual(hb2["lifts"][0]["name"], "HB 2 C Wing Nitte End Lift")
+        self.assertEqual(hb2["lifts"][1]["name"], "HB 2 C Wing Marina End Lift")
+        self.assertEqual(hb2["lifts"][2]["name"], "HB 2 D Wing Nitte End Lift")
+        self.assertEqual(hb2["lifts"][3]["name"], "HB 2 D Wing Marina End Lift")
+
+        status_post, hb2_updated, _ = self._request(
+            "POST",
+            "/api/lifts/1/report",
+            {"block": "HB 2", "floor": "9", "direction": "down"},
+            client_ip="10.0.0.210",
+        )
+        self.assertEqual(status_post, 200)
+        self.assertEqual(hb2_updated["lifts"][0]["floor"], "9")
+
+        # HB 4 remains untouched at Ground
+        _, hb4, _ = self._request("GET", "/api/state?block=HB%204")
+        self.assertEqual(hb4["lifts"][0]["floor"], "G")
+
 
 if __name__ == "__main__":
     unittest.main()
